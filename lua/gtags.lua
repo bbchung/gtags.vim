@@ -2,19 +2,17 @@ local M = {}
 
 local api = vim.api
 local fn = vim.fn
+local windows = fn.has('win32') == 1
+local shell_quote = windows and '"' or "'"
+local single_quote = windows and "'" or [['"'"']]
+local double_quote = windows and '\\"' or '"'
+local ctags_mod_efm = '%f\t%l\t%m'
 
 local state = {
   did_setup = false,
   option = '',
   global_command = '',
-  update_job = nil,
-  update_order = {},
-  update_queue = {},
 }
-
-local function is_windows()
-  return fn.has('win32') == 1 or fn.has('win16') == 1 or fn.has('win95') == 1
-end
 
 local function err(msg)
   api.nvim_echo({ { 'Error: ' .. msg, 'WarningMsg' } }, true, {})
@@ -22,92 +20,73 @@ end
 
 local function parse_command_line(line)
   line = line or ''
-  local option = {}
-  local c = ''
-  local pattern
-  local force_pattern = false
-  local length = #line
-  local i = 1
-
-  if line:sub(1, 5) == 'Gtags' then
-    i = 6
-  end
-  while i <= length and line:sub(i, i) == ' ' do
-    i = i + 1
-  end
-  while i <= length do
-    if line:sub(i, i) == '-' and not force_pattern then
-      i = i + 1
-      if i <= length and line:sub(i, i) == '-' then
-        while i <= length and line:sub(i, i) ~= ' ' do
-          i = i + 1
-        end
-      else
-        while i <= length and line:sub(i, i) ~= ' ' do
-          c = line:sub(i, i)
-          option[#option + 1] = c
-          i = i + 1
-        end
-        if c == 'e' then
-          force_pattern = true
-        end
-      end
-    else
-      local pattern_parts = {}
-      while i <= length do
-        local ch = line:sub(i, i)
-        if ch == "'" then
-          pattern_parts[#pattern_parts + 1] = vim.g.Gtags_Single_Quote_Char
-        elseif ch == '"' then
-          pattern_parts[#pattern_parts + 1] = vim.g.Gtags_Double_Quote_Char
-        else
-          pattern_parts[#pattern_parts + 1] = ch
-        end
-        i = i + 1
-      end
-      pattern = table.concat(pattern_parts)
+  local options = {}
+  local pos = line:match('^%s*()')
+  while true do
+    local option, next_pos = line:match('^%-(%S*)%s*()', pos)
+    if not option then
       break
     end
-    while i <= length and line:sub(i, i) == ' ' do
-      i = i + 1
+    pos = next_pos
+    if option:sub(1, 1) ~= '-' then
+      options[#options + 1] = option
+      if option:sub(-1) == 'e' then
+        break
+      end
     end
   end
-  return table.concat(option), pattern or ''
+  return table.concat(options), line:sub(pos)
 end
 
-local function trim_option(option)
-  return option:gsub('[cenpquv]', '')
+local function working_dir(file)
+  if vim.g.Gtags_Emacs_Like_Mode ~= 1 then
+    return
+  end
+  file = file or fn.expand('%:p')
+  if file ~= '' then
+    return fn.fnamemodify(file, ':h')
+  end
 end
 
-local function global_command(option)
-  local opt = ''
-  if option and option ~= '' then
-    opt = ' ' .. option
+local function custom_quotes()
+  return vim.g.Gtags_Shell_Quote_Char ~= shell_quote
+    or vim.g.Gtags_Single_Quote_Char ~= single_quote
+    or vim.g.Gtags_Double_Quote_Char ~= double_quote
+end
+
+local function command(argv, dir, pattern)
+  local executable = fn.executable(argv[1]) == 1
+  if executable and not dir and not (pattern and custom_quotes()) then
+    if pattern then
+      argv[#argv + 1] = pattern
+    end
+    return argv
   end
-  local current_file = fn.expand('%')
-  if vim.g.Gtags_Emacs_Like_Mode == 1 and current_file ~= '' then
-    local dir = fn.shellescape(fn.expand('%:p:h'))
-    return 'cd ' .. dir .. ' && ' .. state.global_command .. opt
+
+  -- GTAGSGLOBAL also accepts a shell command prefix.
+  local cmd = executable and fn.shellescape(argv[1]) or argv[1]
+  if dir then
+    cmd = 'cd ' .. fn.shellescape(dir) .. ' && ' .. cmd
   end
-  return state.global_command .. opt
+  for i = 2, #argv do
+    cmd = cmd .. ' ' .. fn.shellescape(argv[i])
+  end
+  if pattern then
+    local quote = vim.g.Gtags_Shell_Quote_Char
+    local escaped = pattern:gsub('[\'"]', {
+      ["'"] = vim.g.Gtags_Single_Quote_Char,
+      ['"'] = vim.g.Gtags_Double_Quote_Char,
+    })
+    cmd = cmd .. ' ' .. quote .. escaped .. quote
+  end
+  return cmd
 end
 
 local function file_candidates(lead)
-  local pattern
-  if fn.isdirectory(lead) == 1 then
-    if lead:match('/$') then
-      pattern = lead .. '*'
-    else
-      pattern = lead .. '/*'
-    end
-  else
-    pattern = lead .. '*'
+  if fn.isdirectory(lead) == 1 and lead:sub(-1) ~= '/' then
+    lead = lead .. '/'
   end
-  return fn.glob(pattern, false, true)
-end
-
-local function global_complete(lead)
-  return global_command() .. ' -c' .. state.option .. ' ' .. fn.shellescape(lead)
+  return fn.glob(lead .. '*', false, true)
 end
 
 local function update_file(file)
@@ -117,132 +96,108 @@ local function update_file(file)
   return fn.expand('%:p')
 end
 
-local function update_command(file)
-  local cmd = state.global_command .. ' -u --single-update=' .. fn.shellescape(file)
-  if vim.g.Gtags_Emacs_Like_Mode == 1 and file ~= '' then
-    return 'cd ' .. fn.shellescape(fn.fnamemodify(file, ':p:h')) .. ' && ' .. cmd
-  end
-  return cmd
-end
+local update_order, pending = {}, {}
+local first, last = 1, 0
 
-local function next_update()
-  local file = table.remove(state.update_order, 1)
-  if not file then
-    return nil
-  end
-
-  local item = state.update_queue[file]
-  state.update_queue[file] = nil
-  return item
-end
-
-local start_update
-
-local function enqueue_update(file)
-  file = update_file(file)
-  if file == '' then
-    return false
-  end
-
-  if not state.update_queue[file] then
-    state.update_order[#state.update_order + 1] = file
-  end
-  state.update_queue[file] = {
-    command = update_command(file),
-  }
-  return true
-end
-
-start_update = function()
-  if state.update_job then
-    return
-  end
-
-  local item = next_update()
-  if not item then
-    return
-  end
-
-  local job = fn.jobstart(item.command, {
-    detach = false,
-    on_exit = vim.schedule_wrap(function(_, _)
-      state.update_job = nil
-      start_update()
-    end),
-  })
-
-  if job <= 0 then
-    state.update_job = nil
-    start_update()
-    return
-  end
-  state.update_job = job
-end
-
-function M.exec_load(option, long_option, pattern, flags)
-  fn.setqflist({}, 'r')
-  flags = flags or ''
-  local isfile = false
-  local opt = ''
-
-  if option:find('f', 1, true) then
-    isfile = true
-    if fn.filereadable(pattern) == 0 then
-      err('File ' .. pattern .. ' not found.')
+local function start_update()
+  while first <= last do
+    local file = update_order[first]
+    update_order[first] = nil
+    first = first + 1
+    local cmd = pending[file]
+    -- A save during the running update must be allowed to queue the file again.
+    pending[file] = nil
+    if fn.jobstart(cmd, { on_exit = start_update }) > 0 then
       return
     end
   end
-  if long_option ~= '' then
-    opt = long_option .. ' '
-  end
-  opt = opt .. '--result=' .. vim.g.Gtags_Result .. ' -q' .. trim_option(option)
-  local cmd
-  local quote = vim.g.Gtags_Shell_Quote_Char
-  if isfile then
-    cmd = global_command('--path-style=absolute') .. ' ' .. opt .. ' ' .. quote .. pattern .. quote
-  else
-    cmd = global_command('--path-style=absolute') .. ' ' .. opt .. 'e ' .. quote .. pattern .. quote
+  first, last = 1, 0
+end
+
+function M.auto_update(file)
+  file = update_file(file)
+  if file == '' or pending[file] then
+    return
   end
 
+  local cmd = command({ state.global_command, '-u', '--single-update=' .. file }, working_dir(file))
+  last = last + 1
+  update_order[last] = file
+  pending[file] = cmd
+  if last == 1 then
+    start_update()
+  end
+end
+
+local function quickfix_data(lines)
+  local efm = vim.g.Gtags_Efm
+  if vim.g.Gtags_Result ~= 'ctags-mod' or efm ~= ctags_mod_efm then
+    return { lines = lines, efm = efm }
+  end
+
+  -- GLOBAL emits absolute paths. Resolve each file once per search.
+  local buffers, items = {}, {}
+  for i, line in ipairs(lines) do
+    local path, lnum, text = line:match('^([^\t]+)\t(%d+)\t(.+)$')
+    if not path then
+      return { lines = lines, efm = efm }
+    end
+    local buf = buffers[path] or fn.bufadd(path)
+    buffers[path] = buf
+    items[i] = { bufnr = buf, lnum = tonumber(lnum), nr = -1, text = text }
+  end
+  return { items = items }
+end
+
+function M.exec_load(option, long_option, pattern, flags)
+  local append = (flags or ''):find('a', 1, true)
+  local function fail(msg)
+    if not append then
+      fn.setqflist({}, 'r')
+    end
+    err(msg)
+  end
+
+  local isfile = option:find('f', 1, true)
+  if isfile and fn.filereadable(pattern) == 0 then
+    return fail('File ' .. pattern .. ' not found.')
+  end
+  local args = { state.global_command, '--path-style=absolute' }
+  if long_option ~= '' then
+    args[#args + 1] = long_option
+  end
+  args[#args + 1] = '--result=' .. vim.g.Gtags_Result
+  args[#args + 1] = '-q' .. option:gsub('[cenpquv]', '') .. (isfile and '' or 'e')
+  local dir = working_dir()
+  if dir and isfile then
+    pattern = fn.fnamemodify(pattern, ':p')
+  end
+  local cmd = command(args, dir, pattern)
   local lines = fn.systemlist(cmd)
   if vim.v.shell_error ~= 0 then
     if vim.v.shell_error == 2 then
-      err('invalid arguments. please use the latest GLOBAL.')
+      return fail('invalid arguments. please use the latest GLOBAL.')
     elseif vim.v.shell_error == 3 then
-      err('GTAGS not found.')
-    else
-      err('global command failed. command line: ' .. cmd)
+      return fail('GTAGS not found.')
     end
-    return
+    local display = type(cmd) == 'table' and table.concat(cmd, ' ') or cmd
+    return fail('global command failed. command line: ' .. display)
   end
   if #lines == 0 then
-    if opt:find('f', 1, true) then
-      err('Tag not found in ' .. pattern .. '.')
-    elseif opt:find('P', 1, true) then
-      err('Path which matches to ' .. pattern .. ' not found.')
-    elseif opt:find('g', 1, true) then
-      err('Line which matches to ' .. pattern .. ' not found.')
-    else
-      err('Tag which matches to ' .. quote .. pattern .. quote .. ' not found.')
+    if isfile then
+      return fail('Tag not found in ' .. pattern .. '.')
+    elseif option:find('P', 1, true) then
+      return fail('Path which matches to ' .. pattern .. ' not found.')
+    elseif option:find('g', 1, true) then
+      return fail('Line which matches to ' .. pattern .. ' not found.')
     end
-    return
+    local quote = vim.g.Gtags_Shell_Quote_Char
+    return fail('Tag which matches to ' .. quote .. pattern .. quote .. ' not found.')
   end
 
-  local efm_org = vim.o.errorformat
-  vim.o.errorformat = vim.g.Gtags_Efm
-  if flags:find('a', 1, true) then
-    fn.setqflist({}, 'a', { lines = lines })
-  else
-    fn.setqflist({}, 'r', { lines = lines })
-  end
-  vim.o.errorformat = efm_org
-
+  fn.setqflist({}, append and 'a' or 'r', quickfix_data(lines))
   if vim.g.Gtags_OpenQuickfixWindow == 1 then
-    local open = true
-    if vim.g.Gtags_Close_When_Single == 1 then
-      open = #lines > 1
-    end
-    if not open then
+    if vim.g.Gtags_Close_When_Single == 1 and fn.getqflist({ size = 0 }).size == 1 then
       vim.cmd('cclose')
     elseif vim.g.Gtags_VerticalWindow == 1 then
       vim.cmd('topleft vertical copen')
@@ -251,7 +206,7 @@ function M.exec_load(option, long_option, pattern, flags)
     end
   end
 
-  if not flags:find('a', 1, true) and vim.g.Gtags_No_Auto_Jump ~= 1 then
+  if not append and vim.g.Gtags_No_Auto_Jump ~= 1 then
     vim.cmd('cfirst')
   end
 end
@@ -269,11 +224,7 @@ function M.run_global(line, flags)
     if option:find('f', 1, true) then
       input_line = fn.input('Gtags for file: ', fn.expand('%'), 'file')
     else
-      input_line = fn.input(
-        'Gtags for pattern: ',
-        fn.expand('<cword>'),
-        'custom,v:lua.GtagsCandidateCore'
-      )
+      input_line = fn.input('Gtags for pattern: ', fn.expand('<cword>'), 'custom,v:lua.GtagsCandidateCore')
     end
     local _, input_pattern = parse_command_line(input_line)
     pattern = input_pattern
@@ -287,102 +238,58 @@ end
 
 function M.gtags_cursor()
   local pattern = fn.expand('<cword>')
-  local option = string.format('--from-here="%s:%s"', fn.line('.'), fn.expand('%'))
+  local option = string.format('--from-here=%s:%s', fn.line('.'), fn.expand('%:p'))
   M.exec_load('', option, pattern, '')
 end
 
 function M.gozilla()
-  local lineno = fn.line('.')
-  local filename = fn.expand('%')
-  local cmd
-  if vim.g.Gtags_Emacs_Like_Mode == 1 and filename ~= '' then
-    local dir = fn.shellescape(fn.expand('%:p:h'))
-    cmd = 'cd ' .. dir .. ' && gozilla'
-  else
-    cmd = 'gozilla'
-  end
-  fn.system(cmd .. ' +' .. lineno .. ' ' .. fn.shellescape(filename))
+  local filename = fn.expand('%:p')
+  fn.system(command({ 'gozilla', '+' .. fn.line('.'), filename }, working_dir(filename)))
 end
 
-function M.auto_update(file)
-  if enqueue_update(file) then
-    start_update()
+local function candidates(lead, as_list)
+  if state.option:find('g', 1, true) then
+    return as_list and {} or ''
+  elseif state.option:find('f', 1, true) then
+    local files = file_candidates(lead)
+    return as_list and files or table.concat(files, '\n')
   end
+  local cmd = command({ state.global_command, '-c' .. state.option, lead }, working_dir())
+  return as_list and fn.systemlist(cmd) or fn.system(cmd)
 end
 
-function M.candidate_core(lead, line, pos)
-  if state.option == 'g' then
-    return ''
-  elseif state.option == 'f' then
-    return table.concat(file_candidates(lead), '\n')
-  end
-  return fn.system(global_complete(lead))
+function M.candidate_core(lead)
+  return candidates(lead, false)
 end
 
-function M.command_complete(arg_lead, cmd_line, cursor_pos)
-  state.option = parse_command_line(cmd_line)
-  if state.option == 'g' then
-    return {}
-  elseif state.option == 'f' then
-    return file_candidates(arg_lead)
-  end
-  return fn.systemlist(global_complete(arg_lead))
+function M.command_complete(arg_lead, cmd_line)
+  local args = cmd_line:gsub('^%s*Gtagsa?%s+', '')
+  state.option = parse_command_line(args)
+  return candidates(arg_lead, true)
 end
 
 local function setup_globals()
-  if vim.g.Gtags_OpenQuickfixWindow == nil then
-    vim.g.Gtags_OpenQuickfixWindow = 1
-  end
-  if vim.g.Gtags_VerticalWindow == nil then
-    vim.g.Gtags_VerticalWindow = 0
-  end
-  if vim.g.Gtags_Auto_Map == nil then
-    vim.g.Gtags_Auto_Map = 0
-  end
-  if vim.g.Gtags_Auto_Update == nil then
-    vim.g.Gtags_Auto_Update = 0
-  end
-  if vim.g.Gtags_Emacs_Like_Mode == nil then
-    vim.g.Gtags_Emacs_Like_Mode = 0
-  end
-  if vim.g.Gtags_No_Auto_Jump == nil then
-    if vim.g.Dont_Jump_Automatically == nil then
-      vim.g.Gtags_No_Auto_Jump = 0
-    else
-      vim.g.Gtags_No_Auto_Jump = vim.g.Dont_Jump_Automatically
-    end
-  end
-  if vim.g.Gtags_Close_When_Single == nil then
-    vim.g.Gtags_Close_When_Single = 0
-  end
-
   if vim.g.Gtags_Use_Tags_Format ~= nil then
     vim.g.Gtags_Result = 'ctags'
     vim.g.Gtags_Efm = '%m\t%f\t%l'
   end
-  if vim.g.Gtags_Result == nil then
-    vim.g.Gtags_Result = 'ctags-mod'
-  end
-  if vim.g.Gtags_Efm == nil then
-    vim.g.Gtags_Efm = '%f\t%l\t%m'
-  end
-
-  if vim.g.Gtags_Shell_Quote_Char == nil then
-    if is_windows() then
-      vim.g.Gtags_Shell_Quote_Char = '"'
-    else
-      vim.g.Gtags_Shell_Quote_Char = "'"
-    end
-  end
-  if vim.g.Gtags_Single_Quote_Char == nil then
-    if is_windows() then
-      vim.g.Gtags_Single_Quote_Char = "'"
-      vim.g.Gtags_Double_Quote_Char = '\\"'
-    else
-      local sq = "'"
-      local dq = '"'
-      vim.g.Gtags_Single_Quote_Char = sq .. dq .. sq .. dq .. sq
-      vim.g.Gtags_Double_Quote_Char = '"'
+  local defaults = {
+    Gtags_OpenQuickfixWindow = 1,
+    Gtags_VerticalWindow = 0,
+    Gtags_Auto_Map = 0,
+    Gtags_Auto_Update = 0,
+    Gtags_Emacs_Like_Mode = 0,
+    Gtags_No_Auto_Jump = vim.g.Dont_Jump_Automatically or 0,
+    Gtags_Close_When_Single = 0,
+    Gtags_Result = 'ctags-mod',
+    Gtags_Efm = ctags_mod_efm,
+    Gtags_Shell_Quote_Char = shell_quote,
+    Gtags_Single_Quote_Char = single_quote,
+    Gtags_Double_Quote_Char = double_quote,
+  }
+  for name, value in pairs(defaults) do
+    if vim.g[name] == nil then
+      vim.g[name] = value
     end
   end
 
@@ -420,37 +327,19 @@ local function create_maps()
   end
 end
 
-local function create_commands()
-  api.nvim_create_user_command('Gtags', function(opts)
-    M.run_global(opts.args, '')
-  end, { nargs = '*', complete = M.command_complete, force = true })
-  api.nvim_create_user_command('Gtagsa', function(opts)
-    M.run_global(opts.args, 'a')
-  end, { nargs = '*', complete = M.command_complete, force = true })
-  api.nvim_create_user_command('GtagsCursor', function()
-    M.gtags_cursor()
-  end, { nargs = 0, force = true })
-  api.nvim_create_user_command('Gozilla', function()
-    M.gozilla()
-  end, { nargs = 0, force = true })
-  api.nvim_create_user_command('GtagsUpdate', function()
-    M.auto_update()
-  end, { nargs = 0, force = true })
-end
-
 function M.setup()
   if state.did_setup then
     return
   end
   setup_globals()
-  _G.GtagsCandidateCore = function(lead, line, pos)
-    return M.candidate_core(lead, line, pos)
-  end
-  create_commands()
+  _G.GtagsCandidateCore = M.candidate_core
   create_autocmd()
   create_maps()
-  vim.g.loaded_gtags = 1
   state.did_setup = true
+  -- Explicit setup can run before Neovim sources plugin scripts.
+  if not vim.g.loaded_gtags then
+    vim.cmd('runtime plugin/gtags.lua')
+  end
 end
 
 return M
